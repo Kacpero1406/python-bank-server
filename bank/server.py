@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import socketserver
+import ssl
 
 from .database import BankDatabase, BankError, format_pln, to_grosze
 from .protocol import ProtocolError, Request, Response, receive, send
@@ -32,6 +33,12 @@ class Session:
         if request.action == "logout":
             self.account = None
             return Response(True, "Wylogowano")
+        if request.action == "change_pin":
+            old, new = request.data.get("old"), request.data.get("new")
+            if not isinstance(old, str) or not isinstance(new, str):
+                raise BankError("Podaj obecny i nowy PIN")
+            self.db.change_pin(self.account, old, new)
+            return Response(True, "PIN został zmieniony")
         if request.action == "history":
             rows = [{"date": d, "kind": k, "amount": a} for d, k, a in self.db.history(self.account)]
             return Response(True, data={"history": rows})
@@ -65,9 +72,31 @@ class BankServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], db: BankDatabase):
+    def __init__(self, address: tuple[str, int], db: BankDatabase, tls: ssl.SSLContext | None = None):
         self.db = db
+        self.tls = tls
         super().__init__(address, Handler)
+
+    def finish_request(self, request, client_address) -> None:
+        if self.tls:
+            request.settimeout(Handler.timeout)
+            try:
+                request = self.tls.wrap_socket(request, server_side=True)
+            except OSError:
+                return
+            try:
+                super().finish_request(request, client_address)
+            finally:
+                request.close()
+        else:
+            super().finish_request(request, client_address)
+
+
+def server_tls(certificate: str, key: str) -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(certificate, key)
+    return context
 
 
 def main() -> None:
@@ -75,13 +104,21 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=5555)
     parser.add_argument("--db", default="bank.db")
     parser.add_argument("--demo", action="store_true", help="utwórz dwa konta testowe (PIN 1234)")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--cert", help="certyfikat TLS (PEM)")
+    parser.add_argument("--key", help="klucz prywatny TLS (PEM)")
     args = parser.parse_args()
+    if bool(args.cert) != bool(args.key):
+        parser.error("podaj razem --cert i --key")
+    if args.host not in ("127.0.0.1", "localhost") and not args.cert:
+        parser.error("poza localhost serwer działa tylko z TLS, podaj --cert i --key")
+    tls = server_tls(args.cert, args.key) if args.cert else None
     db = BankDatabase(args.db)
     if args.demo:
         for name in ("Anna Testowa", "Jan Testowy"):
             print(f"{name}: konto {db.create_account(name, '1234', 100_000)}, PIN 1234")
-    with BankServer(("127.0.0.1", args.port), db) as server:
-        print(f"Serwer działa na 127.0.0.1:{args.port} (Ctrl+C kończy)")
+    with BankServer((args.host, args.port), db, tls) as server:
+        print(f"Serwer działa na {args.host}:{args.port}{' z TLS' if tls else ''} (Ctrl+C kończy)")
         try:
             server.serve_forever()
         except KeyboardInterrupt:

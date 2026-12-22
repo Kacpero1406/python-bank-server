@@ -1,11 +1,14 @@
+import shutil
+import ssl
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from bank.client import BankClient
+from bank.client import BankClient, save_history
 from bank.database import BankDatabase, BankError, to_grosze
-from bank.server import BankServer
+from bank.server import BankServer, server_tls
 
 
 @pytest.fixture
@@ -104,3 +107,46 @@ def test_bad_message(connect):
 def test_pin_is_not_stored_in_plain_text(accounts, db):
     row = db._db.execute("SELECT * FROM accounts").fetchone()
     assert "1234" not in [str(x) for x in row]
+
+
+def test_change_pin(connect, accounts, db):
+    client = connect()
+    client.call("login", account=accounts[0], pin="1234")
+    assert not client.call("change_pin", old="0000", new="5678").success
+    assert not client.call("change_pin", old="1234", new="12").success
+    assert client.call("change_pin", old="1234", new="5678").success
+    assert db.login(accounts[0], "5678") == "Anna"
+    with pytest.raises(BankError):
+        db.login(accounts[0], "1234")
+
+
+def test_history_file(tmp_path):
+    path = tmp_path / "historia.csv"
+    save_history(path, [{"date": "2026-01-01 10:00:00", "kind": "wypłata", "amount": -2550}])
+    assert path.read_text(encoding="utf-8-sig").splitlines()[1] == "2026-01-01 10:00:00;wypłata;-25,50"
+
+
+@pytest.mark.skipif(not shutil.which("openssl"), reason="brak programu openssl")
+def test_tls(tmp_path, db, accounts):
+    certificate, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost"]
+        + ["-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"]
+        + ["-addext", "keyUsage=critical,digitalSignature,keyCertSign"]
+        + ["-keyout", str(key), "-out", str(certificate)],
+        check=True,
+        capture_output=True,
+    )
+    server = BankServer(("127.0.0.1", 0), db, server_tls(str(certificate), str(key)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        with pytest.raises(ssl.SSLError):
+            ssl.create_default_context().wrap_socket(BankClient(port=port)._socket, server_hostname="127.0.0.1")
+        client = BankClient(port=port, ca=str(certificate))
+        assert client._socket.version() in ("TLSv1.2", "TLSv1.3")
+        assert client.call("login", account=accounts[0], pin="1234").success
+        client.close()
+    finally:
+        server.shutdown()
+        server.server_close()

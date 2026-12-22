@@ -54,11 +54,15 @@ class BankDatabase:
     def close(self) -> None:
         self._db.close()
 
+    @staticmethod
+    def _check_pin(pin: str) -> None:
+        if not (pin.isascii() and pin.isdigit() and 4 <= len(pin) <= 8):
+            raise BankError("PIN musi mieć od 4 do 8 cyfr")
+
     def create_account(self, owner: str, pin: str, balance: int = 0) -> str:
         if not owner.strip():
             raise BankError("Podaj właściciela konta")
-        if not (pin.isascii() and pin.isdigit() and 4 <= len(pin) <= 8):
-            raise BankError("PIN musi mieć od 4 do 8 cyfr")
+        self._check_pin(pin)
         salt = secrets.token_bytes(16)
         number = "".join(secrets.choice("0123456789") for _ in range(16))
         with self._lock, self._db:
@@ -85,6 +89,17 @@ class BankDatabase:
             if not valid:
                 raise BankError("Nieprawidłowy numer konta lub PIN")
             return owner
+
+    def change_pin(self, number: str, old: str, new: str) -> None:
+        self._check_pin(new)
+        if new == old:
+            raise BankError("Nowy PIN musi być inny niż obecny")
+        self.login(number, old)
+        salt = secrets.token_bytes(16)
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE accounts SET salt = ?, pin = ? WHERE number = ?", (salt, _hash_pin(new, salt), number)
+            )
 
     def balance(self, number: str) -> int:
         with self._lock:
